@@ -33,7 +33,8 @@ export const updateTaskSchema = z.object({
   description: z.string().trim().max(5000).optional().nullable(),
   priority: z.enum(taskPriorityValues).optional(),
   status: z.enum(taskStatusValues).optional(),
-  assignedUserIds: z.array(z.string().trim().min(1)).optional(),
+  assignedUserIds: z.array(z.string().trim().min(1)).min(1).optional(),
+  expectedAssignedUserIds: z.array(z.string().trim().min(1)).optional(),
   dueDate: isoDate.optional().nullable(),
   tags: z.array(z.string().trim().min(1)).optional()
 })

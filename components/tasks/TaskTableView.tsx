@@ -46,6 +46,7 @@ export default function TaskTableView({
       status: TaskStatus
       priority: TaskPriority
       assignedUserIds: string[]
+      expectedAssignedUserIds: string[]
       dueDate: string | null
       tags: string[]
     }>
@@ -257,7 +258,7 @@ export default function TaskTableView({
                     <MultiSelect
                       options={users}
                       selected={t.assignedUsers.map(u => u.id)}
-                      onChange={(next) => void save(t.id, { assignedUserIds: next })}
+                      onChange={(next) => { if (next.length > 0) void save(t.id, { assignedUserIds: next, expectedAssignedUserIds: t.assignedUsers.map(u => u.id) }) }}
                     />
                   </TableCell>
 

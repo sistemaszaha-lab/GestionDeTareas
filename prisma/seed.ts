@@ -4,9 +4,12 @@ import { hashPassword } from "../lib/password"
 const prisma = new PrismaClient()
 
 async function main() {
-  const email = process.env.SEED_ADMIN_EMAIL ?? "sistemaszaha@gmail.com"
-  const username = process.env.SEED_ADMIN_USERNAME ?? "admin"
-  const password = process.env.SEED_ADMIN_PASSWORD ?? "123456789"
+  const email = process.env.SEED_ADMIN_EMAIL?.trim()
+  const username = process.env.SEED_ADMIN_USERNAME?.trim()
+  const password = process.env.SEED_ADMIN_PASSWORD
+  if (!email || !username || !password || password.length < 16) {
+    throw new Error("SEED_ADMIN_EMAIL, SEED_ADMIN_USERNAME y SEED_ADMIN_PASSWORD (mínimo 16 caracteres) son obligatorios")
+  }
 
   console.log("[seed] Starting…")
   console.log("[seed] Admin user:", { email, username, role: "ADMIN" })

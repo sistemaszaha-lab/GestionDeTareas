@@ -20,6 +20,7 @@ import { Badge } from "@/components/shadcn/ui/badge"
 import { Card, CardContent } from "@/components/shadcn/ui/card"
 import { cn } from "@/lib/ui"
 import { MultiSelect } from "@/components/ui/MultiSelect"
+import { sameAssignees } from "@/lib/task-assignees"
 import { 
   Paperclip, 
   Link2, 
@@ -212,7 +213,10 @@ export default function TaskModal(props: {
       if (canAdmin) {
         patch.title = title.trim()
         patch.description = description.trim() ? description.trim() : null
-        patch.assignedUserIds = assignedUserIds
+        if (assignedUserIds.length > 0 && !sameAssignees(assignedUserIds, task.assignedUsers.map(u => u.id))) {
+          patch.assignedUserIds = assignedUserIds
+          patch.expectedAssignedUserIds = task.assignedUsers.map(u => u.id)
+        }
         patch.priority = priority
         patch.dueDate = dueDate ? dueDate : null
       }

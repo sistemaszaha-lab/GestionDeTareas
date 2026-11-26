@@ -309,6 +309,7 @@ export default function KanbanBoard({
       status: TaskStatus
       priority: TaskPriority
       assignedUserIds: string[]
+      expectedAssignedUserIds: string[]
       dueDate: string | null
       tags: string[]
     }>

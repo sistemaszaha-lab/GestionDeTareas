@@ -4,6 +4,7 @@ import { requireSession } from "@/lib/server-auth"
 import { isAdmin, taskByIdWhere } from "@/lib/task-permissions"
 import { softDeleteSingleTask } from "@/lib/task-trash"
 import { updateTaskSchema } from "@/lib/validators"
+import { sameAssignees, normalizeAssignees } from "@/lib/task-assignees"
 import type { NextRequest } from "next/server"
 
 export const runtime = "nodejs"
@@ -21,7 +22,9 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     if (!user) return jsonError("Unauthorized", 401)
 
     const { id } = await Promise.resolve(ctx.params)
-    const existing = await prisma.task.findFirst({
+    return prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${id}))`
+    const existing = await tx.task.findFirst({
       where: taskByIdWhere(user, id),
       include: { assignedUsers: { select: { id: true } } }
     })
@@ -36,7 +39,19 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     // NOTE: `existing` is already scoped for USER, but keep this guard for safety.
     if (!canEditAll && !isAssignee) return jsonError("Forbidden", 403)
 
-    const attemptedAssigneeChange = parsed.data.assignedUserIds && JSON.stringify(parsed.data.assignedUserIds.sort()) !== JSON.stringify(existing.assignedUsers.map((u: any) => u.id).sort())
+    const currentIds = existing.assignedUsers.map((u) => u.id)
+    const requestedIds = parsed.data.assignedUserIds
+    if (requestedIds !== undefined) {
+      if (requestedIds.length === 0) return jsonError("Debes conservar al menos un responsable.", 400)
+      if (!parsed.data.expectedAssignedUserIds || !sameAssignees(parsed.data.expectedAssignedUserIds, currentIds)) {
+        return jsonError("Las asignaciones cambiaron. Actualiza la tarea antes de reasignar.", 409)
+      }
+      const uniqueIds = normalizeAssignees(requestedIds)
+      if (uniqueIds.length !== requestedIds.length) return jsonError("Responsables duplicados.", 400)
+      const found = await tx.user.count({ where: { id: { in: uniqueIds } } })
+      if (found !== uniqueIds.length) return jsonError("Uno o más responsables no existen.", 400)
+    }
+    const attemptedAssigneeChange = requestedIds !== undefined && !sameAssignees(requestedIds, currentIds)
     const attemptedPriorityChange = parsed.data.priority && parsed.data.priority !== (existing as any).priority
     const attemptedTextChange =
       (typeof parsed.data.title === "string" && parsed.data.title !== existing.title) ||
@@ -51,14 +66,14 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     const dueDatePatch =
       typeof parsed.data.dueDate === "undefined" ? {} : { dueDate: parseDueDate(parsed.data.dueDate ?? null) }
 
-    const task = await prisma.task.update({
+    const task = await tx.task.update({
       where: { id },
       data: {
         ...(parsed.data.title ? { title: parsed.data.title } : {}),
         ...(typeof parsed.data.description !== "undefined" ? { description: parsed.data.description ?? null } : {}),
         ...(parsed.data.status ? { status: parsed.data.status as any } : {}),
         ...(parsed.data.priority ? { priority: parsed.data.priority as any } : {}),
-        ...(parsed.data.assignedUserIds ? { assignedUsers: { set: parsed.data.assignedUserIds.map(id => ({ id })) } } : {}),
+        ...(attemptedAssigneeChange ? { assignedUsers: { set: requestedIds!.map(id => ({ id })) } } : {}),
         ...dueDatePatch,
         ...(typeof parsed.data.tags !== "undefined" ? { tags: parsed.data.tags ?? [] } : {})
       },
@@ -72,6 +87,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     })
 
     return jsonOk({ task })
+    })
   } catch (err) {
     return jsonException(err, { route: "PATCH /api/tasks/:id" })
   }

@@ -180,6 +180,7 @@ function TaskRow({
       status: TaskStatus
       priority: TaskPriority
       assignedUserIds: string[]
+      expectedAssignedUserIds: string[]
       dueDate: string | null
       tags: string[]
     }>
@@ -323,7 +324,7 @@ function TaskRow({
                   selected={assignedUserIds}
                   onChange={(next) => {
                     setAssignedUserIds(next)
-                    if (canEditFields) void save({ assignedUserIds: next })
+                    if (canEditFields && next.length > 0) void save({ assignedUserIds: next, expectedAssignedUserIds: task.assignedUsers.map(u => u.id) })
                   }}
                 />
               </div>
