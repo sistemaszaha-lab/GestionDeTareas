@@ -1,55 +1,43 @@
-import fs from "fs/promises"
-import path from "path"
+import { prisma } from "@/lib/prisma"
+import { requireSession } from "@/lib/server-auth"
+import { AttachmentStorageUnavailable, readAttachment, uploadKey } from "@/lib/attachment-storage"
 
 export const runtime = "nodejs"
 
-const CONTENT_TYPES: Record<string, string> = {
-  ".txt": "text/plain; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".csv": "text/csv; charset=utf-8",
-  ".pdf": "application/pdf",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".svg": "image/svg+xml",
-  ".zip": "application/zip",
-  ".mp3": "audio/mpeg",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm"
-}
-
-function contentTypeFor(filename: string) {
-  return CONTENT_TYPES[path.extname(filename).toLowerCase()] ?? "application/octet-stream"
-}
-
-export async function GET(_: Request, ctx: { params: Promise<{ filename: string }> }) {
-  const { filename } = await Promise.resolve(ctx.params)
-  const safeFilename = path.basename(filename)
-  if (!safeFilename || safeFilename !== filename) {
-    return new Response("Not found", { status: 404 })
-  }
-
-  const uploadDir = path.join(process.cwd(), "public", "uploads")
-  const filePath = path.join(uploadDir, safeFilename)
-  const resolvedUploadDir = path.resolve(uploadDir) + path.sep
-  const resolvedFilePath = path.resolve(filePath)
-
-  if (!resolvedFilePath.startsWith(resolvedUploadDir)) {
-    return new Response("Not found", { status: 404 })
-  }
-
+export async function GET(req: Request, ctx: { params: Promise<{ filename: string }> }) {
+  const { filename } = await ctx.params
   try {
-    const data = await fs.readFile(resolvedFilePath)
-    return new Response(data, {
-      headers: {
-        "Content-Type": contentTypeFor(safeFilename),
-        "Cache-Control": "public, max-age=31536000, immutable",
-        "Content-Disposition": `inline; filename="${safeFilename}"`
-      }
-    })
+    uploadKey(filename)
   } catch {
     return new Response("Not found", { status: 404 })
+  }
+
+  const user = await requireSession(req)
+  if (!user) return new Response("Unauthorized", { status: 401 })
+
+  const url = `/uploads/${filename}`
+  const referencedTask = await prisma.task.findFirst({
+    where: {
+      attachments: { array_contains: [{ type: "file", url }] },
+      ...(user.role === "ADMIN" ? {} : { assignedUsers: { some: { id: user.id } } })
+    },
+    select: { id: true }
+  })
+  if (!referencedTask) return new Response("Not found", { status: 404 })
+
+  try {
+    const object = await readAttachment(filename)
+    if (!object) return new Response("Not found", { status: 404 })
+    return new Response(new Uint8Array(object.body), {
+      headers: {
+        "Content-Type": object.contentType || "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${filename.replaceAll('"', "")}"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
+      }
+    })
+  } catch (error) {
+    if (error instanceof AttachmentStorageUnavailable) return new Response("Storage unavailable", { status: 503 })
+    throw error
   }
 }

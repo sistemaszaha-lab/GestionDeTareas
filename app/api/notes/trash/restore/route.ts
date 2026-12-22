@@ -24,23 +24,20 @@ export async function POST(req: Request) {
     const parsed = noteRestoreBulkSchema.safeParse(body)
     if (!parsed.success) return jsonError("Datos inválidos", 400)
 
-    const noteIds = parsed.data.noteIds
-
-    const notes = await prisma.note.findMany({
-      where: { id: { in: noteIds }, userId: user.id }
+    const noteIds = [...new Set(parsed.data.noteIds)]
+    const restored = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Note" WHERE id IN (${Prisma.join(noteIds)}) ORDER BY id FOR UPDATE`
+      const notes = await tx.note.findMany({
+        where: { id: { in: noteIds }, userId: user.id, deletedAt: { not: null } }, select: { id: true }
+      })
+      if (notes.length !== noteIds.length) return false
+      const result = await tx.note.updateMany({
+        where: { id: { in: noteIds }, userId: user.id, deletedAt: { not: null } },
+        data: { deletedAt: null, deletedById: null }
+      })
+      return result.count === noteIds.length
     })
-
-    if (notes.length !== noteIds.length) {
-      return jsonError("Una o más notas no encontradas o sin permisos", 403)
-    }
-
-    await prisma.note.updateMany({
-      where: { id: { in: noteIds } },
-      data: {
-        deletedAt: null,
-        deletedById: null
-      }
-    })
+    if (!restored) return jsonError("Una o más notas no están en la papelera o no tienes permisos", 403)
 
     return jsonOk({ ok: true })
   } catch (err) {

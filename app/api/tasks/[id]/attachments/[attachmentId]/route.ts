@@ -3,8 +3,6 @@ import { prisma } from "@/lib/prisma";
 import { requireSession } from "@/lib/server-auth";
 import { jsonError, jsonException, jsonOk } from "@/lib/http";
 import { isAdmin, taskByIdWhere } from "@/lib/task-permissions";
-import fs from "fs/promises";
-import path from "path";
 
 export const runtime = "nodejs";
 
@@ -21,39 +19,28 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
     if (!user) return jsonError("Unauthorized", 401);
 
     const { id: taskId, attachmentId } = await Promise.resolve(ctx.params);
-    const task = await prisma.task.findFirst({
-      where: taskByIdWhere(user, taskId),
-      include: { assignedUsers: { select: { id: true } } }
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${taskId} FOR UPDATE`
+      const task = await tx.task.findFirst({
+        where: taskByIdWhere(user, taskId),
+        include: { assignedUsers: { select: { id: true } } }
+      })
+      if (!task) return "not-found"
+      const canEdit = isAdmin(user) || task.assignedUsers.some((u) => u.id === user.id)
+      if (!canEdit) return "forbidden"
+      const attachments = Array.isArray(task.attachments) ? (task.attachments as Attachment[]) : []
+      if (!attachments.some((a) => a.id === attachmentId)) return "attachment-not-found"
+      // Sólo se retira esta referencia. La URL puede pertenecer también a otra tarea.
+      await tx.task.update({
+        where: { id: taskId, deletedAt: null },
+        data: { attachments: attachments.filter((a) => a.id !== attachmentId) }
+      })
+      return "ok"
     });
-    if (!task) return jsonError("Tarea no encontrada", 404);
 
-    const canEdit = isAdmin(user) || task.assignedUsers.some((u) => u.id === user.id);
-    if (!canEdit) return jsonError("No tienes permisos para modificar esta tarea", 403);
-
-    const attachments = Array.isArray(task.attachments) ? (task.attachments as Attachment[]) : [];
-    const attachmentToDelete = attachments.find((a) => a.id === attachmentId);
-
-    if (!attachmentToDelete) {
-      return jsonError("Adjunto no encontrado", 404);
-    }
-
-    // Opcional: borrar el archivo físico
-    if (attachmentToDelete?.type === "file") {
-      const filename = path.basename(attachmentToDelete.url);
-      const filepath = path.join(process.cwd(), "public", "uploads", filename);
-      try {
-        await fs.unlink(filepath);
-      } catch (e) {
-        console.error("No se pudo borrar el archivo físico", e);
-      }
-    }
-
-    const updatedAttachments = attachments.filter((a) => a.id !== attachmentId);
-
-    await prisma.task.update({
-      where: { id: taskId },
-      data: { attachments: updatedAttachments }
-    });
+    if (result === "not-found") return jsonError("Tarea no encontrada", 404)
+    if (result === "forbidden") return jsonError("No tienes permisos para modificar esta tarea", 403)
+    if (result === "attachment-not-found") return jsonError("Adjunto no encontrado", 404)
 
     return jsonOk({ ok: true });
   } catch (err) {

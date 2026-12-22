@@ -23,28 +23,35 @@ export async function middleware(req: NextRequest) {
   const needsAuth = pathname.startsWith("/dashboard") || pathname.startsWith("/api")
   if (!needsAuth) return NextResponse.next()
 
+  const hasNextAuthCookie = Boolean(
+    req.cookies.get("next-auth.session-token") || req.cookies.get("__Secure-next-auth.session-token")
+  )
   const nextAuthToken = await getToken({
     req,
     secret: process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET
-  }).catch(() => null)
+  }).catch((error) => {
+    console.warn("[auth] middleware", { path: pathname, reason: "nextauth_token_error", errorName: error instanceof Error ? error.name : "Unknown" })
+    return null
+  })
   if (nextAuthToken) {
     return NextResponse.next()
   }
 
   const token = req.cookies.get(AUTH_COOKIE_NAME)?.value
-  if (!token) return deny(req)
+  if (!token) return deny(req, hasNextAuthCookie ? "invalid_nextauth_cookie" : "missing_session_cookie")
 
   try {
     await verifyAuthToken(token)
     return NextResponse.next()
   } catch {
-    return deny(req)
+    return deny(req, "invalid_legacy_jwt")
   }
 }
 
-function deny(req: NextRequest) {
+function deny(req: NextRequest, reason: string) {
+  console.warn("[auth] middleware", { path: req.nextUrl.pathname, reason })
   if (req.nextUrl.pathname.startsWith("/api")) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: { "X-Auth-Stage": "middleware" } })
   }
   const url = req.nextUrl.clone()
   url.pathname = "/login"

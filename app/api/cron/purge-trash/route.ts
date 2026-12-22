@@ -16,12 +16,19 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
     }
 
-    const result = await purgeExpiredTrash()
+    const dryRun = new URL(req.url).searchParams.get("dry-run") !== "false"
+    if (!dryRun && process.env.PURGE_TRASH_ENABLED !== "true") {
+      return NextResponse.json({ error: "Purge disabled" }, { status: 423 })
+    }
+    const result = await purgeExpiredTrash(25, dryRun)
+    if (result.locked) return NextResponse.json({ error: "Purge already running" }, { status: 409 })
 
     return NextResponse.json(
       {
         ok: true,
         deletedCount: result.deletedCount,
+        deletedNotesCount: result.deletedNotesCount,
+        dryRun: result.dryRun,
         batches: result.batches,
         warningsCount: result.warnings.length
       },

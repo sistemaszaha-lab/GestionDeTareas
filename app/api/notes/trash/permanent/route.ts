@@ -26,19 +26,23 @@ export async function POST(req: Request) {
 
     const noteIds = parsed.data.noteIds
 
-    const notes = await prisma.note.findMany({
-      where: { id: { in: noteIds }, userId: user.id }
+    const ids = [...new Set(noteIds)]
+    const deletedCount = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Note" WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`
+      const notes = await tx.note.findMany({
+        where: { id: { in: ids }, userId: user.id, deletedAt: { not: null } }, select: { id: true }
+      })
+      if (notes.length !== ids.length) return null
+      const result = await tx.note.deleteMany({
+        where: { id: { in: ids }, userId: user.id, deletedAt: { not: null } }
+      })
+      return result.count === ids.length ? result.count : null
     })
-
-    if (notes.length !== noteIds.length) {
-      return jsonError("Una o más notas no encontradas o sin permisos", 403)
+    if (deletedCount === null) {
+      console.warn("[auth] permission", { operation: "permanent_delete_note", reason: "not_trashed_or_out_of_scope" })
+      return jsonError("Una o más notas no están en la papelera o no tienes permisos", 403)
     }
-
-    await prisma.note.deleteMany({
-      where: { id: { in: noteIds } }
-    })
-
-    return jsonOk({ ok: true, deletedCount: noteIds.length })
+    return jsonOk({ ok: true, deletedCount })
   } catch (err) {
     return prismaErrorResponse(err) ?? jsonException(err, { route: "POST /api/notes/trash/permanent" })
   }

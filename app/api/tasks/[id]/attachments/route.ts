@@ -3,9 +3,9 @@ import { prisma } from "@/lib/prisma"
 import { requireSession } from "@/lib/server-auth"
 import { jsonError, jsonException, jsonOk } from "@/lib/http"
 import { isAdmin, taskByIdWhere } from "@/lib/task-permissions"
-import fs from "fs/promises"
 import path from "path"
 import crypto from "crypto"
+import { AttachmentStorageUnavailable, storeAttachment } from "@/lib/attachment-storage"
 
 export const runtime = "nodejs"
 
@@ -33,6 +33,9 @@ function getFiles(formData: FormData) {
 
 export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
+    if (process.env.ATTACHMENT_UPLOADS_DISABLED === "true") {
+      return jsonError("Subidas temporalmente deshabilitadas", 503)
+    }
     const user = await requireSession(req)
     if (!user) return jsonError("Unauthorized", 401)
 
@@ -60,20 +63,11 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
         }
       }
 
-      const uploadDir = path.join(process.cwd(), "public", "uploads")
-
-      try {
-        await fs.access(uploadDir)
-      } catch {
-        await fs.mkdir(uploadDir, { recursive: true })
-      }
-
       for (const file of files) {
         const buffer = Buffer.from(await file.arrayBuffer())
-        const ext = path.extname(file.name)
+        const ext = path.extname(file.name).toLowerCase().replace(/[^a-z0-9.]/g, "").slice(0, 16)
         const filename = `${crypto.randomUUID()}${ext}`
-        const filepath = path.join(uploadDir, filename)
-        await fs.writeFile(filepath, buffer)
+        await storeAttachment(filename, buffer, file.type || "application/octet-stream")
 
         newAttachments.push({
           id: crypto.randomUUID(),
@@ -96,19 +90,26 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       return jsonError("Datos inválidos", 400)
     }
 
-    const currentAttachments = Array.isArray(task.attachments) ? (task.attachments as Attachment[]) : []
-    const updatedAttachments = [...currentAttachments, ...newAttachments]
-
-    await prisma.task.update({
-      where: { id: taskId },
-      data: { attachments: updatedAttachments }
+    const updatedAttachments = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${taskId} FOR UPDATE`
+      const current = await tx.task.findFirst({ where: taskByIdWhere(user, taskId) })
+      if (!current) return null
+      const existing = Array.isArray(current.attachments) ? (current.attachments as Attachment[]) : []
+      const next = [...existing, ...newAttachments]
+      await tx.task.update({ where: { id: taskId, deletedAt: null }, data: { attachments: next } })
+      return next
     })
+    if (!updatedAttachments) return jsonError("Tarea no disponible para adjuntar archivos", 409)
 
     return jsonOk({
       attachment: newAttachments[0] ?? null,
       attachments: updatedAttachments
     })
   } catch (err) {
+    if (err instanceof AttachmentStorageUnavailable) {
+      console.warn("[attachments] storage unavailable during upload")
+      return jsonError("Almacenamiento de archivos no disponible", 503)
+    }
     return jsonException(err, { route: "POST /api/tasks/[id]/attachments" })
   }
 }

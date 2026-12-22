@@ -24,11 +24,11 @@ export async function POST(req: Request) {
     const parsed = noteTrashBulkSchema.safeParse(body)
     if (!parsed.success) return jsonError("Datos inválidos", 400)
 
-    const noteIds = parsed.data.noteIds
+    const noteIds = [...new Set(parsed.data.noteIds)]
 
     // Validate that notes belong to user
     const notes = await prisma.note.findMany({
-      where: { id: { in: noteIds }, userId: user.id }
+      where: { id: { in: noteIds }, userId: user.id, deletedAt: null }
     })
 
     if (notes.length !== noteIds.length) {
@@ -36,7 +36,7 @@ export async function POST(req: Request) {
     }
 
     await prisma.note.updateMany({
-      where: { id: { in: noteIds } },
+      where: { id: { in: noteIds }, userId: user.id, deletedAt: null },
       data: {
         deletedAt: new Date(),
         deletedById: user.id

@@ -1,7 +1,6 @@
-import fs from "fs/promises"
-import path from "path"
-import type { Prisma, TaskStatus } from "@prisma/client"
+import { Prisma, type TaskStatus } from "@prisma/client"
 import { prisma } from "@/lib/prisma"
+import { attachmentExists, AttachmentStorageUnavailable } from "@/lib/attachment-storage"
 import { taskScopeWhere, trashedTaskScopeWhere, type TaskSessionUser } from "@/lib/task-permissions"
 
 const allowedStatuses: TaskStatus[] = ["PENDING", "IN_PROGRESS", "DONE"]
@@ -58,10 +57,10 @@ function normalizeAttachments(value: unknown): AttachmentRecord[] {
   )
 }
 
-function attachmentFilePath(attachment: AttachmentRecord) {
+function attachmentFilename(attachment: AttachmentRecord) {
   if (attachment.type !== "file") return null
-  if (!attachment.url.startsWith("/uploads/")) return null
-  return path.join(process.cwd(), "public", attachment.url.replace(/^\/+/, "").replaceAll("/", path.sep))
+  if (!/^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(attachment.url)) return null
+  return attachment.url.slice("/uploads/".length)
 }
 
 function dedupeWarnings(warnings: string[]) {
@@ -77,40 +76,18 @@ async function collectRestoreWarnings(tasks: RestoredTaskSummary[]) {
     }
 
     for (const attachment of task.attachments) {
-      const filePath = attachmentFilePath(attachment)
-      if (!filePath) continue
+      const filename = attachmentFilename(attachment)
+      if (!filename) continue
 
       try {
-        await fs.access(filePath)
-      } catch {
+        if (await attachmentExists(filename)) continue
         warnings.push(`No se encontró el archivo adjunto "${attachment.name}" para la tarea "${task.title}".`)
-      }
-    }
-  }
-
-  return dedupeWarnings(warnings)
-}
-
-async function cleanupDeletedAttachments(taskTitleById: Map<string, string>, attachmentsByTaskId: Map<string, AttachmentRecord[]>) {
-  const warnings: string[] = []
-
-  for (const [taskId, attachments] of attachmentsByTaskId.entries()) {
-    const taskTitle = taskTitleById.get(taskId) ?? "Tarea"
-
-    for (const attachment of attachments) {
-      const filePath = attachmentFilePath(attachment)
-      if (!filePath) continue
-
-      try {
-        await fs.unlink(filePath)
       } catch (error) {
-        const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code ?? "") : ""
-        if (code === "ENOENT") {
-          warnings.push(`El archivo "${attachment.name}" ya no existía al eliminar permanentemente "${taskTitle}".`)
-          continue
+        if (error instanceof AttachmentStorageUnavailable) {
+          warnings.push(`No se pudo verificar el archivo adjunto "${attachment.name}" para la tarea "${task.title}": almacenamiento no disponible.`)
+        } else {
+          throw error
         }
-
-        warnings.push(`No se pudo borrar el archivo "${attachment.name}" de "${taskTitle}".`)
       }
     }
   }
@@ -130,54 +107,35 @@ function restoreTaskSelect() {
 
 function permanentDeleteSelect() {
   return {
-    id: true,
-    title: true,
-    attachments: true
+    id: true
   } as const
 }
 
-async function permanentlyDeleteTasksInternal(taskIds: string[]) {
+async function permanentlyDeleteTasksInternal(taskIds: string[], user: TaskSessionUser) {
   const normalizedTaskIds = normalizeTaskIds(taskIds)
   if (normalizedTaskIds.length === 0) return { deletedCount: 0, warnings: [] }
-
-  const tasks = await prisma.task.findMany({
-    where: { id: { in: normalizedTaskIds }, deletedAt: { not: null } },
-    select: permanentDeleteSelect()
-  })
-
-  const attachmentsByTaskId = new Map<string, AttachmentRecord[]>()
-  const taskTitleById = new Map<string, string>()
-
-  for (const task of tasks) {
-    attachmentsByTaskId.set(task.id, normalizeAttachments(task.attachments))
-    taskTitleById.set(task.id, task.title)
-  }
-
-  const existingTaskIds = tasks.map((task) => task.id)
-
-  await prisma.$transaction(async (tx) => {
-    await tx.comment.deleteMany({
-      where: { taskId: { in: existingTaskIds } }
+  return prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "Task" WHERE id IN (${Prisma.join(normalizedTaskIds)})
+      ORDER BY id FOR UPDATE
+    `
+    if (locked.length !== normalizedTaskIds.length) throw new Error("La selección de papelera cambió.")
+    const tasks = await tx.task.findMany({
+      where: { id: { in: normalizedTaskIds }, ...trashedTaskScopeWhere(user) },
+      select: permanentDeleteSelect()
     })
-
-    for (const taskId of existingTaskIds) {
-      await tx.task.update({
-        where: { id: taskId },
-        data: {
-          assignedUsers: { set: [] }
-        }
-      })
+    if (tasks.length !== normalizedTaskIds.length) {
+      console.warn("[auth] permission", { operation: "permanent_delete_task", reason: "not_trashed_or_out_of_scope" })
+      throw new Error("Una tarea fue restaurada durante la eliminación o no tienes permiso.")
     }
-
-    await tx.task.deleteMany({
-      where: { id: { in: existingTaskIds } }
+    const deleted = await tx.task.deleteMany({
+      where: { id: { in: normalizedTaskIds }, ...trashedTaskScopeWhere(user) }
     })
+    if (deleted.count !== tasks.length) throw new Error("La selección de papelera cambió.")
+    // Los adjuntos pueden compartirse entre tareas. Su limpieza física requiere
+    // inventario y almacenamiento transaccional; conservarlos evita pérdidas.
+    return { deletedCount: deleted.count, warnings: [] as string[] }
   })
-
-  return {
-    deletedCount: tasks.length,
-    warnings: await cleanupDeletedAttachments(taskTitleById, attachmentsByTaskId)
-  }
 }
 
 export function getTrashDeadline(deletedAt: Date | string) {
@@ -213,6 +171,7 @@ export async function moveTasksToTrash(params: {
     })
 
     if (tasks.length !== taskIds.length) {
+      console.warn("[auth] permission", { operation: "trash_task", reason: "not_active_or_out_of_scope" })
       throw new Error("Una o más tareas no pertenecen a la columna seleccionada o ya están en la papelera.")
     }
 
@@ -241,6 +200,7 @@ export async function restoreTasks(params: { user: TaskSessionUser; taskIds: str
   }
 
   const tasks = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Task" WHERE id IN (${Prisma.join(taskIds)}) ORDER BY id FOR UPDATE`
     const trashedTasks = await tx.task.findMany({
       where: {
         id: { in: taskIds },
@@ -259,13 +219,14 @@ export async function restoreTasks(params: { user: TaskSessionUser; taskIds: str
       }
     }
 
-    await tx.task.updateMany({
+    const updated = await tx.task.updateMany({
       where: {
         id: { in: taskIds },
         ...trashedTaskScopeWhere(params.user)
       },
       data: restoreMeta()
     })
+    if (updated.count !== taskIds.length) throw new Error("La papelera cambió durante la restauración.")
 
     return tx.task.findMany({
       where: { id: { in: taskIds } },
@@ -290,6 +251,7 @@ export async function restoreTaskToColumn(params: {
   columnId: TaskStatus
 }) {
   const task = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${params.taskId} FOR UPDATE`
     const trashedTask = await tx.task.findFirst({
       where: {
         id: params.taskId,
@@ -307,7 +269,7 @@ export async function restoreTaskToColumn(params: {
     }
 
     await tx.task.update({
-      where: { id: params.taskId },
+      where: { id: params.taskId, deletedAt: { not: null } },
       data: {
         status: params.columnId,
         ...restoreMeta()
@@ -333,6 +295,7 @@ export async function restoreTaskToColumn(params: {
 
 export async function softDeleteSingleTask(params: { user: TaskSessionUser; taskId: string }) {
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${params.taskId} FOR UPDATE`
     const task = await tx.task.findFirst({
       where: {
         id: params.taskId,
@@ -347,7 +310,7 @@ export async function softDeleteSingleTask(params: { user: TaskSessionUser; task
     }
 
     await tx.task.update({
-      where: { id: params.taskId },
+      where: { id: params.taskId, deletedAt: null },
       data: deletedMeta(params.user.id)
     })
 
@@ -361,52 +324,53 @@ export async function permanentlyDeleteTasks(params: { user: TaskSessionUser; ta
     throw new Error("Debes seleccionar al menos una tarea.")
   }
 
-  const tasks = await prisma.task.findMany({
-    where: {
-      id: { in: taskIds },
-      ...trashedTaskScopeWhere(params.user)
-    },
-    select: permanentDeleteSelect()
-  })
-
-  if (tasks.length !== taskIds.length) {
-    throw new Error("Una o más tareas no están en la papelera o no tienes permiso para eliminarlas permanentemente.")
-  }
-
-  return permanentlyDeleteTasksInternal(taskIds)
+  return permanentlyDeleteTasksInternal(taskIds, params.user)
 }
 
-export async function purgeExpiredTrash(batchSize = 25) {
-  let deletedCount = 0
-  let batches = 0
-  const warnings: string[] = []
-
-  while (true) {
-    const expiredTasks = await prisma.task.findMany({
-      where: {
-        deletedAt: {
-          not: null,
-          lte: getTrashPurgeCutoff()
-        }
-      },
-      select: { id: true },
-      orderBy: { deletedAt: "asc" },
-      take: batchSize
-    })
-
-    if (expiredTasks.length === 0) break
-
-    const result = await permanentlyDeleteTasksInternal(expiredTasks.map((task) => task.id))
-    deletedCount += result.deletedCount
-    warnings.push(...result.warnings)
-    batches += 1
-  }
-
-  return {
-    deletedCount,
-    batches,
-    warnings: dedupeWarnings(warnings)
-  }
+export async function purgeExpiredTrash(batchSize = 25, dryRun = true) {
+  const startedAt = new Date()
+  const cutoff = getTrashPurgeCutoff(startedAt)
+  const result = await prisma.$transaction(async (tx) => {
+    const [{ acquired }] = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+      SELECT pg_try_advisory_xact_lock(728104, 30) AS acquired
+    `
+    if (!acquired) return { locked: true, deletedCount: 0, deletedNotesCount: 0, batches: 0 }
+    if (dryRun) {
+      const [deletedCount, deletedNotesCount] = await Promise.all([
+        tx.task.count({ where: { deletedAt: { not: null, lte: cutoff } } }),
+        tx.note.count({ where: { deletedAt: { not: null, lte: cutoff } } })
+      ])
+      return { locked: false, deletedCount, deletedNotesCount, batches: 0 }
+    }
+    let deletedCount = 0
+    let deletedNotesCount = 0
+    let batches = 0
+    for (;;) {
+      const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Task" WHERE "deletedAt" IS NOT NULL AND "deletedAt" <= ${cutoff}
+        ORDER BY "deletedAt", id FOR UPDATE SKIP LOCKED LIMIT ${batchSize}
+      `
+      if (!rows.length) break
+      const ids = rows.map((row) => row.id)
+      const deleted = await tx.task.deleteMany({ where: { id: { in: ids }, deletedAt: { not: null, lte: cutoff } } })
+      deletedCount += deleted.count
+      batches++
+    }
+    for (;;) {
+      const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Note" WHERE "deletedAt" IS NOT NULL AND "deletedAt" <= ${cutoff}
+        ORDER BY "deletedAt", id FOR UPDATE SKIP LOCKED LIMIT ${batchSize}
+      `
+      if (!rows.length) break
+      const ids = rows.map((row) => row.id)
+      const deleted = await tx.note.deleteMany({ where: { id: { in: ids }, deletedAt: { not: null, lte: cutoff } } })
+      deletedNotesCount += deleted.count
+      batches++
+    }
+    return { locked: false, deletedCount, deletedNotesCount, batches }
+  }, { timeout: 120_000 })
+  console.info("[purge-trash]", { startedAt, cutoff, dryRun, ...result })
+  return { ...result, dryRun, warnings: [] as string[] }
 }
 
 export function isAllowedStatus(value: string): value is TaskStatus {
