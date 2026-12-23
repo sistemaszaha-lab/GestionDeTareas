@@ -39,6 +39,7 @@ const s3 = createServer(async (req, res) => {
 })
 
 const alert = createServer(async (req, res) => {
+  if (req.headers.authorization !== "Bearer isolated-alert-secret") { res.writeHead(401).end(); return }
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   alerts.push(JSON.parse(Buffer.concat(chunks).toString()))
@@ -58,7 +59,7 @@ async function listen(server, port) {
 
 async function run(overrides = {}) {
   const env = { ...process.env, MAINTENANCE_ISOLATED_TEST: "true", MAINTENANCE_MODE: "dry-run", CRON_SECRET: "isolated-secret",
-    MAINTENANCE_ALERT_WEBHOOK_URL: "http://127.0.0.1:4012/alert",
+    MAINTENANCE_ALERT_WEBHOOK_URL: "http://127.0.0.1:4012/alert", MAINTENANCE_ALERT_WEBHOOK_TOKEN: "isolated-alert-secret",
     SOURCE_S3_BUCKET: "source", SOURCE_S3_REGION: "auto", SOURCE_S3_ENDPOINT: "http://127.0.0.1:4011", SOURCE_S3_ACCESS_KEY_ID: "source-test", SOURCE_S3_SECRET_ACCESS_KEY: "source-test-secret",
     BACKUP_S3_BUCKET: "backup", BACKUP_S3_REGION: "auto", BACKUP_S3_ENDPOINT: "http://127.0.0.1:4011", BACKUP_S3_ACCESS_KEY_ID: "backup-test", BACKUP_S3_SECRET_ACCESS_KEY: "backup-test-secret",
     PATH: `/tmp/zahalab-pg-bin/usr/lib/postgresql/18/bin:${process.env.PATH}`, ...overrides }
@@ -88,6 +89,7 @@ try {
   assert.equal(manifest.attachments[0].sha256, hash(objects.get("/source/uploads/test.txt")))
   assert.ok(objects.has(`/backup/${manifest.database.key}`))
   assert.ok(objects.has(`/backup/${manifest.attachments[0].backupKey}`))
+  assert.equal(alerts.length, 0, "successful backup and dry-run must not notify")
   console.log("backup-restore-hashes-and-dry-run passed", { restoredCounts: manifest.database.restoredCounts, attachmentCount: record.attachmentCount })
 
   const oldKey = "/backup/runs/old.json"
@@ -101,6 +103,7 @@ try {
   assert.ok(!objects.has(orphanKey))
   assert.ok(objects.has(`/backup/${manifest.database.key}`), "shared database object must remain")
   assert.match(second.output, /"expiredManifests":1/)
+  assert.equal(alerts.length, 0, "successful retention must not notify")
   console.log("thirty-day-retention-and-shared-objects passed")
 
   failPurge = true

@@ -146,11 +146,12 @@ async function pruneBackups(storage, currentKey) {
 
 async function notifyFailure(error) {
   const url = process.env.MAINTENANCE_ALERT_WEBHOOK_URL
-  if (!url) return
+  const token = process.env.MAINTENANCE_ALERT_WEBHOOK_TOKEN
+  if (!url || !token) return
   if (!url.startsWith("https://") && !(isolated && url.startsWith("http://127.0.0.1:"))) return
   const reason = error instanceof Error && error.message.includes("configured cost limit") ? "size_limit" : "execution_failed"
   try {
-    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ project: "Zaha Lab", runId, stage, status: "failed", reason }),
       signal: AbortSignal.timeout(10_000) })
     console.log(JSON.stringify({ event: "zahalab_maintenance_alert", runId, delivered: response.ok, httpStatus: response.status }))
@@ -161,6 +162,7 @@ async function main() {
   if (process.env.RAILWAY_PROJECT_ID !== EXPECTED_PROJECT && !isolated) throw new Error("Wrong Railway project")
   if (isolated && !(process.env.DATABASE_URL ?? "").includes("zahalab_trash_test")) throw new Error("Isolated database required")
   if (process.env.MAINTENANCE_MODE !== "dry-run") throw new Error("Only dry-run is enabled")
+  if (process.env.MAINTENANCE_ALERT_WEBHOOK_URL && !process.env.MAINTENANCE_ALERT_WEBHOOK_TOKEN) throw new Error("Missing MAINTENANCE_ALERT_WEBHOOK_TOKEN")
   const source = s3("SOURCE_S3")
   const backup = s3("BACKUP_S3")
   if (source.bucket === backup.bucket) throw new Error("Source and backup buckets must differ")
