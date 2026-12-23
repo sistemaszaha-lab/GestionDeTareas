@@ -161,7 +161,8 @@ async function notifyFailure(error) {
 async function main() {
   if (process.env.RAILWAY_PROJECT_ID !== EXPECTED_PROJECT && !isolated) throw new Error("Wrong Railway project")
   if (isolated && !(process.env.DATABASE_URL ?? "").includes("zahalab_trash_test")) throw new Error("Isolated database required")
-  if (process.env.MAINTENANCE_MODE !== "dry-run") throw new Error("Only dry-run is enabled")
+  const mode = process.env.MAINTENANCE_MODE
+  if (mode !== "dry-run" && mode !== "real") throw new Error("Invalid MAINTENANCE_MODE")
   if (process.env.MAINTENANCE_ALERT_WEBHOOK_URL && !process.env.MAINTENANCE_ALERT_WEBHOOK_TOKEN) throw new Error("Missing MAINTENANCE_ALERT_WEBHOOK_TOKEN")
   const source = s3("SOURCE_S3")
   const backup = s3("BACKUP_S3")
@@ -205,12 +206,36 @@ async function main() {
     })
     if (!response.ok) throw new Error(`Purge dry-run HTTP ${response.status}`)
     const preview = await response.json()
-    if (preview.dryRun !== true || preview.ok !== true) throw new Error("Purge endpoint did not confirm dry-run")
+    if (preview.dryRun !== true || preview.ok !== true || !Number.isSafeInteger(preview.deletedCount) || !Number.isSafeInteger(preview.deletedNotesCount)
+      || preview.deletedCount < 0 || preview.deletedNotesCount < 0 || preview.warningsCount !== 0) throw new Error("Invalid purge dry-run response")
     stage = "backup-retention"
     const retention = await pruneBackups(backup, manifestKey)
+    let purged = null
+    let remaining = null
+    if (mode === "real") {
+      stage = "purge-real"
+      const purgeResponse = await fetch(`${purgeUrl}?dry-run=false`, {
+        method: "POST", headers: { authorization: `Bearer ${required("CRON_SECRET")}` }, signal: AbortSignal.timeout(120_000)
+      })
+      if (!purgeResponse.ok) throw new Error(`Purge real HTTP ${purgeResponse.status}`)
+      purged = await purgeResponse.json()
+      if (purged.ok !== true || purged.dryRun !== false || !Number.isSafeInteger(purged.deletedCount) || !Number.isSafeInteger(purged.deletedNotesCount)
+        || purged.deletedCount < 0 || purged.deletedNotesCount < 0 || purged.warningsCount !== 0) throw new Error("Invalid purge real response")
+      stage = "post-purge-verification"
+      const verifyResponse = await fetch(`${purgeUrl}?dry-run=true`, {
+        method: "POST", headers: { authorization: `Bearer ${required("CRON_SECRET")}` }, signal: AbortSignal.timeout(120_000)
+      })
+      if (!verifyResponse.ok) throw new Error(`Post-purge dry-run HTTP ${verifyResponse.status}`)
+      remaining = await verifyResponse.json()
+      if (remaining.ok !== true || remaining.dryRun !== true || remaining.deletedCount !== 0 || remaining.deletedNotesCount !== 0 || remaining.warningsCount !== 0) {
+        throw new Error("Expired trash remains after purge")
+      }
+    }
     stage = "complete"
     console.log(JSON.stringify({ event: "zahalab_maintenance", status: "success", runId, manifestKey, sourceSha256, backupBytes: dump.length,
-      attachmentCount: attachments.length, restoredCounts: counts, expiredTasks: preview.deletedCount, expiredNotes: preview.deletedNotesCount, dryRun: true, retention }))
+      attachmentCount: attachments.length, restoredCounts: counts, expiredTasks: preview.deletedCount, expiredNotes: preview.deletedNotesCount,
+      dryRun: mode === "dry-run", purgedTasks: purged?.deletedCount ?? 0, purgedNotes: purged?.deletedNotesCount ?? 0,
+      remainingExpiredTasks: remaining?.deletedCount ?? null, remainingExpiredNotes: remaining?.deletedNotesCount ?? null, retention }))
   } finally {
     source.client.destroy()
     backup.client.destroy()

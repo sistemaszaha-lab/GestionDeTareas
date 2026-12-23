@@ -11,6 +11,10 @@ const objects = new Map([["/source/uploads/test.txt", Buffer.from("isolated atta
 const modifiedAt = new Map()
 const alerts = []
 let failPurge = false
+let failReal = false
+let failPost = false
+let purged = false
+const purgeRequests = []
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex")
 
 // The AWS list operation uses a bucket-level GET with a query string.
@@ -47,10 +51,18 @@ const alert = createServer(async (req, res) => {
 })
 
 const purge = createServer((req, res) => {
-  if (req.headers.authorization !== "Bearer isolated-secret" || !req.url?.includes("dry-run=true")) {
+  if (req.headers.authorization !== "Bearer isolated-secret") {
     res.writeHead(401).end(); return
   }
-  res.writeHead(failPurge ? 500 : 200, { "content-type": "application/json" }).end(JSON.stringify(failPurge ? { error: "test failure" } : { ok: true, dryRun: true, deletedCount: 2, deletedNotesCount: 1 }))
+  const dryRun = new URL(req.url, "http://localhost").searchParams.get("dry-run") !== "false"
+  purgeRequests.push(dryRun ? "dry-run" : "real")
+  if ((dryRun && (failPurge || (purged && failPost))) || (!dryRun && failReal)) {
+    res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "test failure" })); return
+  }
+  const deletedCount = purged ? 0 : 2
+  const deletedNotesCount = purged ? 0 : 1
+  if (!dryRun) purged = true
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, dryRun, deletedCount, deletedNotesCount, warningsCount: 0 }))
 })
 
 async function listen(server, port) {
@@ -125,6 +137,54 @@ try {
   assert.match(attachmentLimitFailure.output, /Attachment backup exceeds configured cost limit/)
   assert.equal(alerts.at(-1)?.stage, "attachment-backup")
   console.log("attachment-limit-immediate-alert passed")
+
+  failPurge = true
+  const requestsBeforeBlocked = purgeRequests.length
+  const blockedReal = await run({ MAINTENANCE_MODE: "real" })
+  assert.equal(blockedReal.code, 1)
+  assert.deepEqual(purgeRequests.slice(requestsBeforeBlocked), ["dry-run"], "failed preview must block real purge")
+  assert.equal(alerts.at(-1)?.stage, "purge-dry-run")
+  failPurge = false
+  console.log("failed-precheck-blocks-real-purge passed")
+
+  const requestsBeforeBackupFailure = purgeRequests.length
+  const blockedByBackup = await run({ MAINTENANCE_MODE: "real", MAINTENANCE_MAX_DUMP_BYTES: "1" })
+  assert.equal(blockedByBackup.code, 1)
+  assert.deepEqual(purgeRequests.slice(requestsBeforeBackupFailure), [], "failed backup must block all purge requests")
+  assert.equal(alerts.at(-1)?.stage, "database-dump")
+  console.log("failed-backup-blocks-real-purge passed")
+
+  purged = false
+  const requestsBeforeReal = purgeRequests.length
+  const alertsBeforeReal = alerts.length
+  const real = await run({ MAINTENANCE_MODE: "real" })
+  assert.equal(real.code, 0, real.output)
+  assert.deepEqual(purgeRequests.slice(requestsBeforeReal), ["dry-run", "real", "dry-run"])
+  const realRecord = JSON.parse(real.output.trim().split("\n").at(-1))
+  assert.equal(realRecord.dryRun, false)
+  assert.equal(realRecord.purgedTasks, 2)
+  assert.equal(realRecord.purgedNotes, 1)
+  assert.equal(realRecord.remainingExpiredTasks, 0)
+  assert.equal(alerts.length, alertsBeforeReal)
+  assert.equal(objects.get("/source/uploads/test.txt").toString(), "isolated attachment")
+  console.log("real-mode-backup-then-purge-and-postcheck passed")
+
+  purged = false
+  failReal = true
+  const failedReal = await run({ MAINTENANCE_MODE: "real" })
+  assert.equal(failedReal.code, 1)
+  assert.equal(alerts.at(-1)?.stage, "purge-real")
+  assert.equal(purged, false)
+  failReal = false
+  console.log("real-purge-failure-alert passed")
+
+  purged = false
+  failPost = true
+  const failedPost = await run({ MAINTENANCE_MODE: "real" })
+  assert.equal(failedPost.code, 1)
+  assert.equal(alerts.at(-1)?.stage, "post-purge-verification")
+  failPost = false
+  console.log("post-purge-verification-alert passed")
 } finally {
   s3.close()
   purge.close()
